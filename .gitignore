@@ -1,0 +1,18 @@
+# Local secrets
+.env.local
+.env
+.gh_token
+
+# Eval result artifacts
+evals/results/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# LinkedIn slide artifacts (not part of the project)
+linkedin_slides.html
+slides_png/
+export_slides.py
