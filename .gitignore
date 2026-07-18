@@ -16,3 +16,5 @@ __pycache__/
 linkedin_slides.html
 slides_png/
 export_slides.py
+
+checkpoints.sqlite

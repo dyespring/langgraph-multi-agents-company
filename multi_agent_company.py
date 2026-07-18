@@ -9,7 +9,10 @@ from langchain_openai import ChatOpenAI
 from langchain_tavily import TavilySearch
 from langgraph.graph import StateGraph, END
 from langchain.agents import create_agent
-
+import sqlite3
+from langgraph.checkpoint.sqlite import SqliteSaver
+# (InMemorySaver alternative: from langgraph.checkpoint.memory import InMemorySaver)
+from langgraph.types import interrupt, Command
 
 # ==========================================
 # 0. Load local secrets from .env.local
@@ -110,8 +113,16 @@ def researcher_node(state: ResearchState):
         "research_count": state.get("research_count", 0) + 1,
     }
 
+# Demo hook: when True, the Writer raises once to simulate a mid-run crash.
+# Used by experiments/checkpoint_resume_demo.py; stays False for normal runs/evals.
+CRASH_WRITER_ONCE = False
+
 # --- Node B: Writer ---
 def writer_node(state: ResearchState):
+    global CRASH_WRITER_ONCE
+    if CRASH_WRITER_ONCE:
+        CRASH_WRITER_ONCE = False  # only crash the first time we reach the Writer
+        raise RuntimeError("💥 Simulated Writer crash (checkpoint-resume demo)")
     print("✍️ [Writer] Drafting the report based on the gathered data...")
     prompt = f"""You are a Senior Business Analyst.
     Task: {state['task']}
@@ -217,6 +228,26 @@ def supervisor_node(state: ResearchState):
     print(f"   -> Routing task to: {decision}")
     return {"next_node": decision}
 
+
+def human_gate(state: ResearchState, config):
+    # Off by default -> pass-through. Enabled only when the caller opts in.
+    if not config["configurable"].get("human_review", False):
+        return {}
+
+    decision = interrupt({
+        "draft": state["draft"],
+        "reviewer_feedback": state.get("feedback", ""),
+        "instructions": "Type 'approve' to finish, or enter revision feedback.",
+    })
+
+    text = (decision or "").strip()
+    if text.lower() == "approve":
+        return {"feedback": "PASS"}
+    # Human feedback -> Supervisor will route back to the Writer.
+    # NOTE: do NOT bump loop_count here (the Reviewer already owns that counter).
+    return {"feedback": text}
+
+
 # ==========================================
 # 4. Orchestrate the Graph (Build the Pipeline)
 # ==========================================
@@ -226,6 +257,7 @@ workflow = StateGraph(ResearchState)
 workflow.add_node("Researcher", researcher_node)
 workflow.add_node("Writer", writer_node)
 workflow.add_node("Reviewer", reviewer_node)
+workflow.add_node("HumanGate", human_gate)
 workflow.add_node("Supervisor", supervisor_node)
 
 # Set the Entry Point: The task always goes to the Supervisor first
@@ -250,10 +282,18 @@ workflow.add_edge("Writer", "Reviewer")       # Send directly to QA after writin
 
 # The Reviewer goes back to the Supervisor. 
 # (The Supervisor will read the Reviewer's feedback and route to FINISH or back to work)
-workflow.add_edge("Reviewer", "Supervisor")
+# workflow.add_edge("Reviewer", "Supervisor")
+
+workflow.add_edge("Reviewer", "HumanGate")
+workflow.add_edge("HumanGate", "Supervisor")
 
 # Compile the Graph
-app = workflow.compile()
+_conn = sqlite3.connect(
+    Path(__file__).resolve().parent / "checkpoints.sqlite",
+    check_same_thread=False,
+)
+checkpointer = SqliteSaver(_conn)
+app = workflow.compile(checkpointer=checkpointer)
 
 
 # ==========================================
@@ -289,7 +329,7 @@ if __name__ == "__main__":
     
     # Define the initial request
     initial_state = {
-        "task": "Write a brief market analysis of the Meta Quest 3 VR headset.",
+        "task": "Analyze market reception of a niche open-source developer tool for LLM observability.",
         "research_data": "",
         "draft": "",
         "feedback": "",
@@ -300,19 +340,33 @@ if __name__ == "__main__":
     # Trigger the workflow
     # final_state = app.invoke(initial_state)
 
-    final_state = app.invoke(
-    initial_state,
-    config={
-        "run_name": "Meta-quest-3-report",
-        "tags": ["demo", "market-analysis"],
-        "metadata": {"task": initial_state["task"]},
-    },
-)
+    config = {
+        "configurable": {
+            "thread_id": "llm-observability-report",
+            "human_review": True,  # <-- enable human review for final approval
+        },
+        "run_name": "LLM-observability-report",
+        "tags": ["demo", "llm-observability"],
+        "metadata": {"task": initial_state["task"]}
+    }
+    result = app.invoke(initial_state, config)
+    while "__interrupt__" in result:
+        payload = result["__interrupt__"][0].value
+        print("\n----- DRAFT FOR REVIEW -----")
+        print(payload["draft"][:2000])
+        print("QA feedback:", payload["reviewer_feedback"])
+        answer = input(payload["instructions"] + " ")
+        result = app.invoke(Command(resume=answer), config)
     
-    print("\n===========================================")
-    print("✅ Task Complete! Here is the final report:")
-    print("===========================================\n")
-    print(final_state["draft"])
+    final_state = result
+
+    snapshot = app.get_state(config)
+    print("Resumable?  next =", snapshot.next)   # () means finished
+    print("Persisted counters:", {k: snapshot.values.get(k) for k in ("loop_count", "research_count")})
+
+    print("\n🕓 Checkpoint history (newest first):")
+    for st in app.get_state_history(config):
+        print(f"  step={st.metadata.get('step'):>2}  next={st.next}")
 
     report_path = save_report(initial_state["task"], final_state["draft"])
     print(f"\n📝 Report saved to: {report_path}")

@@ -8,6 +8,7 @@ the draft) so heuristic/trajectory evaluators can inspect the counters
 
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 # Make the repo root importable when run as `python evals/run_eval.py`.
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +36,7 @@ def run_graph(inputs: dict) -> dict:
     final_state = app.invoke(
         initial_state,
         config={
+            "configurable": {"thread_id": f"eval-{uuid4()}"},   # <-- required now
             "run_name": "eval-report",
             "tags": ["eval", "phase1"],
             "metadata": {"task": inputs["task"]},
